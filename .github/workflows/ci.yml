@@ -11,8 +11,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build native runtime (strict C11)
-        run: make
+      - name: Build and install native runtime (strict C11)
+        run: |
+          make
+          sudo make install
 
       - name: Install Python package
         run: |

@@ -35,7 +35,7 @@ def find_rt_binary() -> str:
     if found:
         return found
     raise FileNotFoundError(
-        "syscallseal-rt binary not found. Run `make` in /root/syscallseal or set SYSCALLSEAL_RT."
+        "syscallseal-rt binary not found. Run `make && sudo make install` in the repository root or set SYSCALLSEAL_RT."
     )
 
 

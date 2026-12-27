@@ -70,7 +70,11 @@ runs:
       run: |
         set -euo pipefail
         make -C "$ACTION_PATH"
-        install -m 0755 "$ACTION_PATH/build/syscallseal-rt" /usr/local/bin/syscallseal-rt
+        if [[ "$(id -u)" -eq 0 ]]; then
+          install -m 0755 "$ACTION_PATH/build/syscallseal-rt" /usr/local/bin/syscallseal-rt
+        else
+          sudo install -m 0755 "$ACTION_PATH/build/syscallseal-rt" /usr/local/bin/syscallseal-rt
+        fi
         python3 -m pip install --no-build-isolation --no-deps "$ACTION_PATH" || \
           python3 -m pip install --no-build-isolation --no-deps --break-system-packages "$ACTION_PATH"
 
