@@ -1,0 +1,261 @@
+[
+  {
+    "eco": "npm",
+    "pkg": "chalk",
+    "v1": "5.2.0",
+    "v2": "5.3.0",
+    "rc1": 0,
+    "rc2": 0,
+    "t1": 0.63,
+    "t2": 0.58,
+    "events_v1": 1052,
+    "events_v2": 1052,
+    "raw_added": 58,
+    "norm_added_total": 1,
+    "norm_added_actionable": 0,
+    "norm_added_med_plus": 0,
+    "norm_max_sev": "info",
+    "med_plus_items": [],
+    "low_info_items": [
+      {
+        "category": "net_connect",
+        "change": "added",
+        "value": "104.16.2.34:443",
+        "severity": "info",
+        "reason": "possible CDN IP rotation (same port, unchanged DNS hosts)"
+      }
+    ],
+    "dns_v1": [
+      "registry.npmjs.org"
+    ],
+    "dns_v2": [
+      "registry.npmjs.org"
+    ],
+    "exec_v1": [
+      "/usr/bin/node",
+      "/usr/bin/npm"
+    ],
+    "exec_v2": [
+      "/usr/bin/node",
+      "/usr/bin/npm"
+    ],
+    "sens_v2": [
+      "read:<HOME>/.npmrc"
+    ]
+  },
+  {
+    "eco": "npm",
+    "pkg": "commander",
+    "v1": "11.0.0",
+    "v2": "11.1.0",
+    "rc1": 0,
+    "rc2": 0,
+    "t1": 0.58,
+    "t2": 0.58,
+    "events_v1": 1052,
+    "events_v2": 1052,
+    "raw_added": 57,
+    "norm_added_total": 0,
+    "norm_added_actionable": 0,
+    "norm_added_med_plus": 0,
+    "norm_max_sev": "none",
+    "med_plus_items": [],
+    "low_info_items": [],
+    "dns_v1": [
+      "registry.npmjs.org"
+    ],
+    "dns_v2": [
+      "registry.npmjs.org"
+    ],
+    "exec_v1": [
+      "/usr/bin/node",
+      "/usr/bin/npm"
+    ],
+    "exec_v2": [
+      "/usr/bin/node",
+      "/usr/bin/npm"
+    ],
+    "sens_v2": [
+      "read:<HOME>/.npmrc"
+    ]
+  },
+  {
+    "eco": "npm",
+    "pkg": "dotenv",
+    "v1": "16.3.1",
+    "v2": "16.4.5",
+    "rc1": 0,
+    "rc2": 0,
+    "t1": 0.56,
+    "t2": 0.55,
+    "events_v1": 1048,
+    "events_v2": 1048,
+    "raw_added": 53,
+    "norm_added_total": 0,
+    "norm_added_actionable": 0,
+    "norm_added_med_plus": 0,
+    "norm_max_sev": "none",
+    "med_plus_items": [],
+    "low_info_items": [],
+    "dns_v1": [
+      "registry.npmjs.org"
+    ],
+    "dns_v2": [
+      "registry.npmjs.org"
+    ],
+    "exec_v1": [
+      "/usr/bin/node",
+      "/usr/bin/npm"
+    ],
+    "exec_v2": [
+      "/usr/bin/node",
+      "/usr/bin/npm"
+    ],
+    "sens_v2": [
+      "read:<HOME>/.npmrc"
+    ]
+  },
+  {
+    "eco": "npm",
+    "pkg": "esbuild",
+    "v1": "0.24.0",
+    "v2": "0.24.2",
+    "rc1": 0,
+    "rc2": 0,
+    "t1": 1.05,
+    "t2": 1.03,
+    "events_v1": 1383,
+    "events_v2": 1396,
+    "raw_added": 293,
+    "norm_added_total": 2,
+    "norm_added_actionable": 1,
+    "norm_added_med_plus": 0,
+    "norm_max_sev": "low",
+    "med_plus_items": [],
+    "low_info_items": [
+      {
+        "category": "fs_write",
+        "change": "added",
+        "value": "<PROJECT>/node_modules/@esbuild/netbsd-arm64/**",
+        "severity": "low",
+        "reason": "new write inside project/venv/cache scope"
+      },
+      {
+        "category": "net_connect",
+        "change": "added",
+        "value": "104.16.0.34:443",
+        "severity": "info",
+        "reason": "possible CDN IP rotation (same port, unchanged DNS hosts)"
+      }
+    ],
+    "dns_v1": [
+      "registry.npmjs.org"
+    ],
+    "dns_v2": [
+      "registry.npmjs.org"
+    ],
+    "exec_v1": [
+      "/usr/bin/node",
+      "/usr/bin/npm",
+      "/usr/bin/sh",
+      "<PROJECT>/node_modules/esbuild/bin/esbuild"
+    ],
+    "exec_v2": [
+      "/usr/bin/node",
+      "/usr/bin/npm",
+      "/usr/bin/sh",
+      "<PROJECT>/node_modules/esbuild/bin/esbuild"
+    ],
+    "sens_v2": [
+      "read:<HOME>/.npmrc"
+    ]
+  },
+  {
+    "eco": "pip",
+    "pkg": "click",
+    "v1": "8.1.6",
+    "v2": "8.1.7",
+    "rc1": 0,
+    "rc2": 0,
+    "t1": 0.5,
+    "t2": 0.51,
+    "events_v1": 985,
+    "events_v2": 984,
+    "raw_added": 140,
+    "norm_added_total": 0,
+    "norm_added_actionable": 0,
+    "norm_added_med_plus": 0,
+    "norm_max_sev": "none",
+    "med_plus_items": [],
+    "low_info_items": [],
+    "dns_v1": [
+      "files.pythonhosted.org",
+      "pypi.org"
+    ],
+    "dns_v2": [
+      "files.pythonhosted.org",
+      "pypi.org"
+    ],
+    "exec_v1": [
+      "/usr/bin/cut",
+      "/usr/bin/getopt",
+      "/usr/bin/lsb_release",
+      "/usr/bin/python3",
+      "/usr/bin/tr",
+      "/usr/bin/uname"
+    ],
+    "exec_v2": [
+      "/usr/bin/cut",
+      "/usr/bin/getopt",
+      "/usr/bin/lsb_release",
+      "/usr/bin/python3",
+      "/usr/bin/tr",
+      "/usr/bin/uname"
+    ],
+    "sens_v2": []
+  },
+  {
+    "eco": "pip",
+    "pkg": "requests",
+    "v1": "2.31.0",
+    "v2": "2.32.3",
+    "rc1": 0,
+    "rc2": 0,
+    "t1": 0.83,
+    "t2": 0.83,
+    "events_v1": 1637,
+    "events_v2": 1639,
+    "raw_added": 640,
+    "norm_added_total": 0,
+    "norm_added_actionable": 0,
+    "norm_added_med_plus": 0,
+    "norm_max_sev": "none",
+    "med_plus_items": [],
+    "low_info_items": [],
+    "dns_v1": [
+      "files.pythonhosted.org",
+      "pypi.org"
+    ],
+    "dns_v2": [
+      "files.pythonhosted.org",
+      "pypi.org"
+    ],
+    "exec_v1": [
+      "/usr/bin/cut",
+      "/usr/bin/getopt",
+      "/usr/bin/lsb_release",
+      "/usr/bin/python3",
+      "/usr/bin/tr",
+      "/usr/bin/uname"
+    ],
+    "exec_v2": [
+      "/usr/bin/cut",
+      "/usr/bin/getopt",
+      "/usr/bin/lsb_release",
+      "/usr/bin/python3",
+      "/usr/bin/tr",
+      "/usr/bin/uname"
+    ],
+    "sens_v2": []
+  }
+]
