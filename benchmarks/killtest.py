@@ -137,7 +137,9 @@ def main() -> None:
                 "dns_v2": r2["norm"]["capabilities"]["net"]["dns_hosts"],
                 "exec_v1": r1["norm"]["capabilities"]["exec"],
                 "exec_v2": r2["norm"]["capabilities"]["exec"],
+                "lifecycle_exec_v2": r2["norm"]["capabilities"].get("lifecycle", {}).get("exec", []),
                 "sens_v2": r2["norm"]["capabilities"]["fs"]["sensitive"],
+                "manager_only_sens_v2": r2["norm"]["capabilities"].get("manager_only_sensitive_read", []),
             }
             results.append(row)
             print(

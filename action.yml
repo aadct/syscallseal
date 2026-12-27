@@ -1,0 +1,124 @@
+name: SyscallSeal Capability Gate
+description: Record, diff, and enforce rootless Landlock + seccomp-unotify capability manifests for package install scripts.
+
+branding:
+  icon: lock
+  color: green
+
+inputs:
+  baseline:
+    description: "Path to baseline .capseal.json manifest to diff against."
+    required: true
+  command:
+    description: "Install command to record and compare against baseline (e.g. 'npm install --no-audit --no-fund')."
+    required: true
+  package:
+    description: "Optional package label recorded in the candidate manifest."
+    required: false
+    default: ""
+  preset:
+    description: "Normalization preset (auto, npm, pip, cargo, go, generic)."
+    required: false
+    default: "auto"
+  fail-on:
+    description: "Minimum added capability severity to fail the gate (info, low, medium, high, critical)."
+    required: false
+    default: "medium"
+  scrub-env:
+    description: "Strip credential-like environment variables before running the command (true/false)."
+    required: false
+    default: "true"
+  enforce:
+    description: "Enforce the baseline manifest strictly instead of only recording and diffing (true/false)."
+    required: false
+    default: "false"
+  out-manifest:
+    description: "Where to write the recorded candidate manifest."
+    required: false
+    default: "candidate.capseal.json"
+  out-sarif:
+    description: "Optional path to write SARIF 2.1.0 report."
+    required: false
+    default: "syscallseal.sarif"
+  out-md:
+    description: "Optional path to write Markdown diff summary."
+    required: false
+    default: "syscallseal-diff.md"
+  append-summary:
+    description: "Append Markdown diff summary to GITHUB_STEP_SUMMARY (true/false)."
+    required: false
+    default: "true"
+
+outputs:
+  manifest:
+    description: "Path to candidate .capseal.json manifest."
+    value: ${{ steps.run.outputs.manifest }}
+  sarif:
+    description: "Path to generated SARIF report."
+    value: ${{ steps.run.outputs.sarif }}
+  exit-code:
+    description: "Diff gate exit code (0 pass, 10 low/medium, 20 high/critical)."
+    value: ${{ steps.run.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build and install SyscallSeal
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        make -C "$ACTION_PATH"
+        install -m 0755 "$ACTION_PATH/build/syscallseal-rt" /usr/local/bin/syscallseal-rt
+        python3 -m pip install --no-build-isolation --no-deps "$ACTION_PATH" || \
+          python3 -m pip install --no-build-isolation --no-deps --break-system-packages "$ACTION_PATH"
+
+    - name: Run SyscallSeal capability gate
+      id: run
+      shell: bash
+      env:
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_PACKAGE: ${{ inputs.package }}
+        INPUT_PRESET: ${{ inputs.preset }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SCRUB_ENV: ${{ inputs.scrub-env }}
+        INPUT_ENFORCE: ${{ inputs.enforce }}
+        INPUT_OUT_MANIFEST: ${{ inputs.out-manifest }}
+        INPUT_OUT_SARIF: ${{ inputs.out-sarif }}
+        INPUT_OUT_MD: ${{ inputs.out-md }}
+        INPUT_APPEND_SUMMARY: ${{ inputs.append-summary }}
+      run: |
+        set -euo pipefail
+        read -r -a CMD_ARR <<< "$INPUT_COMMAND"
+        common_args=(--preset "$INPUT_PRESET")
+        if [[ "$INPUT_SCRUB_ENV" == "true" ]]; then
+          common_args+=(--scrub-env)
+        fi
+        if [[ "$INPUT_ENFORCE" == "true" ]]; then
+          syscallseal enforce -m "$INPUT_BASELINE" --mode strict "${common_args[@]}" -- "${CMD_ARR[@]}"
+          echo "manifest=$INPUT_BASELINE" >> "$GITHUB_OUTPUT"
+          echo "sarif=" >> "$GITHUB_OUTPUT"
+          echo "exit-code=0" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        rec_args=(-o "$INPUT_OUT_MANIFEST" "${common_args[@]}")
+        if [[ -n "$INPUT_PACKAGE" ]]; then
+          rec_args+=(--package "$INPUT_PACKAGE")
+        fi
+        syscallseal record "${rec_args[@]}" -- "${CMD_ARR[@]}"
+        set +e
+        syscallseal diff "$INPUT_BASELINE" "$INPUT_OUT_MANIFEST" --format md --out "$INPUT_OUT_MD" --fail-on "$INPUT_FAIL_ON"
+        diff_rc=$?
+        set -e
+        if [[ -n "$INPUT_OUT_SARIF" ]]; then
+          syscallseal diff "$INPUT_BASELINE" "$INPUT_OUT_MANIFEST" --format sarif --out "$INPUT_OUT_SARIF" --fail-on "$INPUT_FAIL_ON" || true
+        fi
+        if [[ "$INPUT_APPEND_SUMMARY" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" && -f "$INPUT_OUT_MD" ]]; then
+          cat "$INPUT_OUT_MD" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        echo "manifest=$INPUT_OUT_MANIFEST" >> "$GITHUB_OUTPUT"
+        echo "sarif=$INPUT_OUT_SARIF" >> "$GITHUB_OUTPUT"
+        echo "exit-code=$diff_rc" >> "$GITHUB_OUTPUT"
+        exit "$diff_rc"

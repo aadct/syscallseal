@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build native runtime (strict C11)
+        run: make
+
+      - name: Install Python package
+        run: |
+          python3 -m pip install --no-build-isolation --no-deps . || \
+            python3 -m pip install --no-build-isolation --no-deps --break-system-packages .
+
+      - name: Probe kernel capabilities
+        run: |
+          syscallseal check --json
+
+      - name: Run unit tests
+        run: python3 -m unittest tests/test_unit.py -v
+
+      - name: Run kernel integration tests
+        run: python3 -m unittest tests/test_integration.py -v
+
+      - name: Smoke-test CLI outputs (MD, SARIF, export-landrun)
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, tempfile
+          from pathlib import Path
+          with tempfile.TemporaryDirectory() as td:
+              p = Path(td)
+              subprocess.run(["syscallseal", "record", "-o", str(p / "v1.json"), "--", "python3", "-c", "print(1)"], check=True)
+              subprocess.run(["syscallseal", "record", "-o", str(p / "v2.json"), "--", "python3", "-c", "print(2)"], check=True)
+              md = subprocess.check_output(["syscallseal", "diff", str(p / "v1.json"), str(p / "v2.json"), "--format", "md"], text=True)
+              assert "SyscallSeal Diff:" in md
+              sarif = json.loads(subprocess.check_output(["syscallseal", "diff", str(p / "v1.json"), str(p / "v2.json"), "--format", "sarif"], text=True))
+              assert sarif["version"] == "2.1.0"
+              lr = subprocess.check_output(["syscallseal", "export-landrun", str(p / "v1.json")], text=True)
+              assert lr.startswith("landrun ")
+          print("CLI smoke checks OK")
+          PY

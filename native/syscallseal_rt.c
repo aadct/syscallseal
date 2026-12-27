@@ -153,6 +153,9 @@
 #define MAX_POLICY_RULES 8192
 #define MAX_DNS_FDS 256
 #define MAX_DYNAMIC_ALLOW 1024
+#define MAX_ENV_SCAN 256
+#define ENV_ITEM_CAP 256
+#define MAX_TAINTED_TGIDS 4096
 
 struct open_how_compat {
     uint64_t flags;
@@ -192,6 +195,7 @@ enum rule_kind {
     R_NET_BIND,
     R_DNS_HOST,
     R_DENY_SENSITIVE,
+    R_MANAGER_ALLOW_SENS,
     R_LL_RO,
     R_LL_RX,
     R_LL_RW,
@@ -263,6 +267,8 @@ static struct {
     size_t n_rules;
     size_t cap_rules;
     struct dns_fd_entry dns_fds[MAX_DNS_FDS];
+    uint32_t tainted_tgids[MAX_TAINTED_TGIDS];
+    size_t n_tainted;
     struct dedup_set seen;
     struct dedup_set dyn_allow;
 } G;
@@ -510,6 +516,7 @@ static void load_policy(const char *path) {
         else if (strcmp(k, "NET_BIND") == 0) add_rule(R_NET_BIND, v);
         else if (strcmp(k, "DNS_HOST") == 0) add_rule(R_DNS_HOST, v);
         else if (strcmp(k, "DENY_SENSITIVE") == 0) add_rule(R_DENY_SENSITIVE, v);
+        else if (strcmp(k, "MANAGER_ALLOW_SENS") == 0) add_rule(R_MANAGER_ALLOW_SENS, v);
         else if (strcmp(k, "LL_RO") == 0) add_rule(R_LL_RO, v);
         else if (strcmp(k, "LL_RX") == 0) add_rule(R_LL_RX, v);
         else if (strcmp(k, "LL_RW") == 0) add_rule(R_LL_RW, v);
@@ -565,6 +572,96 @@ static bool is_sensitive_path(const char *path) {
         if (G.rules[i].kind == R_DENY_SENSITIVE) {
             if (path_matches_rule(path, G.rules[i].val)) return true;
         }
+    }
+    return false;
+}
+
+static bool manager_allows_sensitive(const char *path) {
+    for (size_t i = 0; i < G.n_rules; i++) {
+        if (G.rules[i].kind == R_MANAGER_ALLOW_SENS) {
+            if (path_matches_rule(path, G.rules[i].val)) return true;
+        }
+    }
+    return false;
+}
+
+static bool is_proc_environ_path(const char *path) {
+    if (!path) return false;
+    if (strcmp(path, "/proc/self/environ") == 0 || strcmp(path, "/proc/thread-self/environ") == 0) {
+        return true;
+    }
+    if (strncmp(path, "/proc/", 6) == 0) {
+        const char *p = path + 6;
+        if (*p >= '0' && *p <= '9') {
+            while (*p >= '0' && *p <= '9') p++;
+            if (strcmp(p, "/environ") == 0) return true;
+        }
+    }
+    return false;
+}
+
+static bool tainted_contains(uint32_t tgid) {
+    if (tgid <= 1 || G.n_tainted == 0) return false;
+    uint32_t idx = (tgid * 2654435761U) & (MAX_TAINTED_TGIDS - 1);
+    for (size_t probe = 0; probe < MAX_TAINTED_TGIDS; probe++) {
+        uint32_t v = G.tainted_tgids[(idx + probe) & (MAX_TAINTED_TGIDS - 1)];
+        if (v == 0) return false;
+        if (v == tgid) return true;
+    }
+    return false;
+}
+
+static void tainted_add(uint32_t tgid) {
+    if (tgid <= 1 || tgid == (uint32_t)G.child_pid) return;
+    if (G.n_tainted * 2 >= MAX_TAINTED_TGIDS) return;
+    uint32_t idx = (tgid * 2654435761U) & (MAX_TAINTED_TGIDS - 1);
+    for (size_t probe = 0; probe < MAX_TAINTED_TGIDS; probe++) {
+        size_t s = (idx + probe) & (MAX_TAINTED_TGIDS - 1);
+        if (G.tainted_tgids[s] == tgid) return;
+        if (G.tainted_tgids[s] == 0) {
+            G.tainted_tgids[s] = tgid;
+            G.n_tainted++;
+            return;
+        }
+    }
+}
+
+static bool read_proc_tgid_ppid(uint32_t pid, uint32_t *tgid_out, uint32_t *ppid_out) {
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/%u/status", pid);
+    FILE *fp = fopen(p, "r");
+    if (!fp) return false;
+    char line[256];
+    bool ok = false;
+    if (tgid_out) *tgid_out = pid;
+    if (ppid_out) *ppid_out = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (tgid_out && strncmp(line, "Tgid:", 5) == 0) {
+            unsigned long v = 0;
+            if (sscanf(line + 5, "%lu", &v) == 1) { *tgid_out = (uint32_t)v; ok = true; }
+        } else if (ppid_out && strncmp(line, "PPid:", 5) == 0) {
+            unsigned long v = 0;
+            if (sscanf(line + 5, "%lu", &v) == 1) { *ppid_out = (uint32_t)v; ok = true; }
+        }
+    }
+    fclose(fp);
+    return ok;
+}
+
+static bool is_pid_lifecycle(uint32_t pid) {
+    if (G.n_tainted == 0) return false;
+    uint32_t cur = pid;
+    uint32_t orig_tgid = pid;
+    for (int depth = 0; depth < 6 && cur > 1; depth++) {
+        uint32_t tgid = cur, ppid = 0;
+        if (!read_proc_tgid_ppid(cur, &tgid, &ppid)) break;
+        if (depth == 0) orig_tgid = tgid;
+        if (tainted_contains(tgid)) {
+            if (depth > 0) tainted_add(orig_tgid);
+            return true;
+        }
+        if (tgid == (uint32_t)G.child_pid || ppid <= 1 || ppid == cur) break;
+        cur = ppid;
     }
     return false;
 }
@@ -853,6 +950,22 @@ static int install_seccomp_child(void) {
     n = add_notify_syscall(filter, n, __NR_bpf);
     n = add_notify_syscall(filter, n, __NR_userfaultfd);
     n = add_notify_syscall(filter, n, __NR_perf_event_open);
+
+    /* Exotic socket families (allow AF_UNSPEC/UNIX/INET/INET6/NETLINK in kernel with 0 overhead) */
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 12);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4);
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, 0);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNSPEC, 5, 0);
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 4, 0);
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 3, 0);
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 2, 0);
+    filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_NETLINK, 1, 0);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    /* Restore nr register for subsequent checks (unreachable when nr==socket) */
+    filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
 
     /* Default allow */
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
@@ -1213,10 +1326,12 @@ static void emit_event_line(const char *event_type, const char *op, const char *
                             uint16_t port, const char *proto, uint32_t pid,
                             char argv[MAX_ARGV_CAPTURE][ARGV_ITEM_CAP], int argc,
                             const char *action_taken, bool sensitive) {
-    char key[PATH_CAP + 128];
+    bool lifecycle = is_pid_lifecycle(pid);
+    const char *phase = lifecycle ? "lifecycle" : "manager";
+    char key[PATH_CAP + 160];
     if (G.dedup && G.mode == MODE_RECORD) {
-        snprintf(key, sizeof(key), "%s|%s|%s|%u|%s",
-                 event_type, op ? op : "", target ? target : "", (unsigned)port, proto ? proto : "");
+        snprintf(key, sizeof(key), "%s|%s|%s|%s|%u|%s",
+                 phase, event_type, op ? op : "", target ? target : "", (unsigned)port, proto ? proto : "");
         if (!dedup_insert(&G.seen, key)) return;
     }
     G.stat_logged++;
@@ -1228,6 +1343,8 @@ static void emit_event_line(const char *event_type, const char *op, const char *
     json_write_escaped(G.out_fp, op ? op : "");
     fputs(",\"target\":", G.out_fp);
     json_write_escaped(G.out_fp, target ? target : "");
+    fputs(",\"phase\":", G.out_fp);
+    json_write_escaped(G.out_fp, phase);
     if (port > 0) fprintf(G.out_fp, ",\"port\":%u", (unsigned)port);
     if (proto && *proto) {
         fputs(",\"proto\":", G.out_fp);
@@ -1271,8 +1388,11 @@ static enum ipc_decision ask_ipc(uint64_t id, uint32_t pid, const char *event_ty
         return G.strict_non_interactive || G.default_deny || sensitive ? DEC_DENY : DEC_ALLOW;
     }
 
+    const char *phase = is_pid_lifecycle(pid) ? "lifecycle" : "manager";
     fputs("{\"type\":\"prompt\",\"id\":", G.ipc_fp);
-    fprintf(G.ipc_fp, "%llu,\"pid\":%u,\"event\":", (unsigned long long)id, pid);
+    fprintf(G.ipc_fp, "%llu,\"pid\":%u,\"phase\":", (unsigned long long)id, pid);
+    json_write_escaped(G.ipc_fp, phase);
+    fputs(",\"event\":", G.ipc_fp);
     json_write_escaped(G.ipc_fp, event_type);
     fputs(",\"op\":", G.ipc_fp);
     json_write_escaped(G.ipc_fp, op ? op : "");
@@ -1489,7 +1609,8 @@ static void handle_open_like(struct seccomp_notif *req, struct seccomp_notif_res
     resolve_dirfd_path(req->pid, dirfd, rel, full, sizeof(full));
 
     /* O_PATH alone is stat/dirfd lookup noise unless targeting a sensitive path */
-    bool sens = is_sensitive_path(full);
+    bool lifecycle = is_pid_lifecycle(req->pid);
+    bool sens = is_sensitive_path(full) || (lifecycle && is_proc_environ_path(full));
     if ((flags & O_PATH) && !sens) {
         notif_continue(resp, req->id);
         return;
@@ -1507,12 +1628,57 @@ static void handle_open_like(struct seccomp_notif *req, struct seccomp_notif_res
         return;
     }
     bool allowed = is_write ? fs_rule_allows(R_FS_W, full) : fs_rule_allows(R_FS_R, full);
+    /* Manager phase may explicitly read e.g. ~/.npmrc while lifecycle scripts stay hard-denied */
+    if (sens && !lifecycle && !is_write && manager_allows_sensitive(full)) {
+        sens = false;
+        allowed = true;
+    }
     handle_enforce_decision(req, resp, "fs", op, full, 0, "", sens, allowed,
                             true, dirfd, rel, flags, mode, resolve_flags, empty_argv, 0);
 }
 
+static bool env_value_nonempty(const char *entry, const char *key_eq) {
+    size_t l = strlen(key_eq);
+    return strncmp(entry, key_eq, l) == 0 && entry[l] != '\0';
+}
+
+static void scan_exec_envp(uint32_t pid, int mem_fd, uint64_t envp_ptr, uint64_t id,
+                           bool *out_lifecycle, const char **out_inject_var) {
+    *out_lifecycle = false;
+    *out_inject_var = NULL;
+    if (envp_ptr == 0) return;
+    char buf[ENV_ITEM_CAP];
+    for (int i = 0; i < MAX_ENV_SCAN; i++) {
+        uint64_t ptr = 0;
+        if (!read_mem_exact(mem_fd, envp_ptr + (uint64_t)i * sizeof(uint64_t), &ptr, sizeof(ptr), id)) break;
+        if (ptr == 0) break;
+        if (!read_cstr(mem_fd, ptr, buf, sizeof(buf), id)) break;
+        if (strncmp(buf, "npm_lifecycle_event=", 20) == 0) {
+            const char *ev = buf + 20;
+            if (strcmp(ev, "preinstall") == 0 || strcmp(ev, "install") == 0 ||
+                strcmp(ev, "postinstall") == 0 || strcmp(ev, "prepare") == 0 ||
+                strcmp(ev, "prepublish") == 0 || strcmp(ev, "prepublishOnly") == 0 ||
+                strcmp(ev, "prepack") == 0 || strcmp(ev, "postpack") == 0 ||
+                strcmp(ev, "preuninstall") == 0 || strcmp(ev, "uninstall") == 0 ||
+                strcmp(ev, "postuninstall") == 0) {
+                *out_lifecycle = true;
+            }
+        } else if (env_value_nonempty(buf, "LD_PRELOAD=")) {
+            *out_inject_var = "LD_PRELOAD";
+        } else if (env_value_nonempty(buf, "LD_AUDIT=")) {
+            *out_inject_var = "LD_AUDIT";
+        } else if (env_value_nonempty(buf, "NODE_OPTIONS=")) {
+            *out_inject_var = "NODE_OPTIONS";
+        } else if (env_value_nonempty(buf, "PYTHONSTARTUP=")) {
+            *out_inject_var = "PYTHONSTARTUP";
+        }
+    }
+    (void)pid;
+}
+
 static void handle_exec_like(struct seccomp_notif *req, struct seccomp_notif_resp *resp, int mem_fd,
-                             int dirfd, uint64_t path_ptr, uint64_t argv_ptr, int exec_flags) {
+                             int dirfd, uint64_t path_ptr, uint64_t argv_ptr, uint64_t envp_ptr,
+                             int exec_flags) {
     char rel[PATH_CAP] = {0};
     char full[PATH_CAP] = {0};
     if (exec_flags & AT_EMPTY_PATH) {
@@ -1541,6 +1707,40 @@ static void handle_exec_like(struct seccomp_notif *req, struct seccomp_notif_res
 
     bool is_initial = (G.initial_exec_pending && (pid_t)req->pid == G.child_pid);
     if (is_initial) G.initial_exec_pending = false;
+
+    bool env_lifecycle = false;
+    const char *inject_var = NULL;
+    if (!is_initial && envp_ptr != 0) {
+        scan_exec_envp(req->pid, mem_fd, envp_ptr, req->id, &env_lifecycle, &inject_var);
+    }
+    /* Detect Python PEP 517 build hooks / setup.py as lifecycle scripts */
+    if (!is_initial && !env_lifecycle) {
+        for (int i = 0; i < argc; i++) {
+            if (strstr(argv[i], "pyproject_hooks/_in_process") != NULL ||
+                strstr(argv[i], "setup.py") != NULL) {
+                env_lifecycle = true;
+                break;
+            }
+        }
+    }
+    if (env_lifecycle) {
+        uint32_t tgid = req->pid;
+        read_proc_tgid_ppid(req->pid, &tgid, NULL);
+        tainted_add(tgid);
+    }
+
+    if (inject_var != NULL) {
+        bool block_inject = (strcmp(inject_var, "NODE_OPTIONS") != 0) || env_lifecycle || is_pid_lifecycle(req->pid);
+        if (block_inject) {
+            if (G.mode == MODE_RECORD) {
+                emit_event_line("syscall", "danger", inject_var, 0, "", req->pid, argv, argc, "record", true);
+            } else if (!is_initial) {
+                handle_enforce_decision(req, resp, "syscall", "danger", inject_var, 0, "", true, false,
+                                        false, AT_FDCWD, NULL, 0, 0, 0, argv, argc);
+                return;
+            }
+        }
+    }
 
     if (G.mode == MODE_RECORD) {
         emit_event_line("exec", is_initial ? "exec_init" : "exec", full, 0, "",
@@ -1787,6 +1987,20 @@ static void dispatch_notif(struct seccomp_notif *req, struct seccomp_notif_resp 
     __u64 *a = req->data.args;
     char empty_argv[MAX_ARGV_CAPTURE][ARGV_ITEM_CAP];
 
+    /* Exotic socket families (only reached when BPF filtered non-standard domain) */
+    if (nr == __NR_socket) {
+        char sock_lbl[48];
+        snprintf(sock_lbl, sizeof(sock_lbl), "socket(domain=%llu)", (unsigned long long)a[0]);
+        if (G.mode == MODE_RECORD) {
+            emit_event_line("syscall", "danger", sock_lbl, 0, "", req->pid, empty_argv, 0, "record", true);
+            notif_continue(resp, req->id);
+        } else {
+            handle_enforce_decision(req, resp, "syscall", "danger", sock_lbl, 0, "", true, false,
+                                    false, AT_FDCWD, NULL, 0, 0, 0, empty_argv, 0);
+        }
+        return;
+    }
+
     /* Dangerous syscalls don't need /proc/pid/mem */
     if (nr == __NR_memfd_create || nr == __NR_ptrace ||
         nr == __NR_process_vm_readv || nr == __NR_process_vm_writev ||
@@ -1837,10 +2051,10 @@ static void dispatch_notif(struct seccomp_notif *req, struct seccomp_notif_resp 
             handle_open_like(req, resp, mem_fd, AT_FDCWD, a[0], O_CREAT | O_WRONLY | O_TRUNC, (mode_t)a[1], 0);
             break;
         case __NR_execve:
-            handle_exec_like(req, resp, mem_fd, AT_FDCWD, a[0], a[1], 0);
+            handle_exec_like(req, resp, mem_fd, AT_FDCWD, a[0], a[1], a[2], 0);
             break;
         case __NR_execveat:
-            handle_exec_like(req, resp, mem_fd, (int)a[0], a[1], a[2], (int)a[4]);
+            handle_exec_like(req, resp, mem_fd, (int)a[0], a[1], a[2], a[3], (int)a[4]);
             break;
         case __NR_unlink:
             handle_fs_mut(req, resp, mem_fd, "unlink", AT_FDCWD, a[0]);

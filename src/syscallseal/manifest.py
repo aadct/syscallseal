@@ -16,19 +16,40 @@ SCHEMA_VERSION = 1
 SENSITIVE_HOME_REL = (
     ".ssh",
     ".aws",
+    ".azure",
     ".gnupg",
     ".kube",
     ".npmrc",
     ".pypirc",
     ".netrc",
     ".git-credentials",
+    ".pgpass",
+    ".my.cnf",
+    ".vault-token",
+    ".terraformrc",
+    ".terraform.d/credentials.tfrc.json",
     ".docker/config.json",
     ".config/gh",
     ".config/gcloud",
     ".config/op",
     ".config/rclone",
+    ".config/pip/pip.conf",
+    ".config/stripe",
+    ".config/vercel",
+    ".config/netlify",
+    ".config/heroku",
+    ".config/fly",
     ".config/systemd/user",
     ".config/autostart",
+    # AI coding assistant configs / tokens (targeted by 2025-2026 worms)
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".cursor",
+    ".continue",
+    ".config/opencode",
+    ".config/anthropic",
+    ".config/openai",
     ".cargo/credentials",
     ".cargo/credentials.toml",
     ".gem/credentials",
@@ -100,6 +121,8 @@ _PIP_CACHE_RE = re.compile(r"^(.*/pip|.*/\.cache/pip)/(http|http-v2|wheels|selfc
 _NPM_CACHE_RE = re.compile(
     r"^(.*/\.npm|.*/npm-cache)/(_cacache|_logs|_npx|_prebuilds)(?:/.*)?$"
 )
+_CARGO_CACHE_RE = re.compile(r"^(.*/\.cargo)/(registry|git)(?:/.*)?$")
+_GO_CACHE_RE = re.compile(r"^(.*/go/pkg/mod|.*/\.cache/go-build)(?:/.*)?$")
 _PROC_PID_RE = re.compile(r"^/proc/\d+(/.*)?$")
 _PTS_RE = re.compile(r"^/dev/pts/\d+$")
 _SYS_LIB_READ_PREFIXES = (
@@ -217,6 +240,9 @@ def is_sensitive_path(path: str, home_dir: str | None = None) -> bool:
         if base.lower().endswith(".pem") and ("/ssl/" in norm or "ca-certificates" in norm):
             return False
         return True
+    # CI / git persistence paths (targeted by Shai-Hulud 2.0 rogue workflows/hooks)
+    if "/.github/workflows" in norm or norm.endswith("/.github/workflows") or "/.git/hooks" in norm:
+        return True
     return False
 
 
@@ -289,6 +315,8 @@ def normalize_fs_path(path: str, op: str, ctx: RunContext, normalize: bool = Tru
             m_nm = _NODE_MODULES_PKG_RE.match(out)
             if m_nm:
                 return f"<PROJECT>/node_modules/{m_nm.group(2)}/**", False
+            if ctx.preset == "cargo" and (out.startswith("<PROJECT>/target/") or out == "<PROJECT>/target"):
+                return "<PROJECT>/target/**", False
             return out, False
 
     # Home caches (never touches .ssh/.aws/.npmrc because sens=True exited early!)
@@ -301,6 +329,14 @@ def normalize_fs_path(path: str, op: str, ctx: RunContext, normalize: bool = Tru
     m_pip_c = _PIP_CACHE_RE.match(out)
     if m_pip_c:
         return f"{m_pip_c.group(1)}/{m_pip_c.group(2)}/**", False
+
+    m_cargo_c = _CARGO_CACHE_RE.match(out)
+    if m_cargo_c:
+        return f"{m_cargo_c.group(1)}/{m_cargo_c.group(2)}/**", False
+
+    m_go_c = _GO_CACHE_RE.match(out)
+    if m_go_c:
+        return f"{m_go_c.group(1)}/**", False
 
     # Scoped temp dir
     if ctx.tmp_dir and ctx.tmp_dir != "/tmp":
@@ -401,11 +437,19 @@ def build_manifest(
     net_public_ips: set[str] = set()
     dangerous_syscalls: set[str] = set()
     raw_counts = {"fs": 0, "exec": 0, "net": 0, "dns": 0, "syscall": 0}
+    lifecycle_fs_sensitive: set[str] = set()
+    manager_fs_sensitive_read: set[str] = set()
+    lifecycle_exec: set[str] = set()
+    lifecycle_dns: set[str] = set()
+    lifecycle_ports: set[int] = set()
+    lifecycle_fs_write: set[str] = set()
+    lifecycle_danger: set[str] = set()
 
     for ev in events:
         etype = ev.get("event", "")
         op = ev.get("op", "")
         target = ev.get("target", "")
+        phase = ev.get("phase", "manager")
         port = int(ev.get("port", 0) or 0)
         proto = ev.get("proto", "")
         if etype in raw_counts:
@@ -414,13 +458,20 @@ def build_manifest(
         if etype == "fs":
             norm_t, sens = normalize_fs_path(target, op, rc, normalize=normalize)
             if sens or ev.get("sensitive"):
-                fs_sensitive.add(f"{op}:{norm_t}")
+                entry = f"{op}:{norm_t}"
+                fs_sensitive.add(entry)
+                if phase == "lifecycle":
+                    lifecycle_fs_sensitive.add(entry)
+                elif op in ("read", "readdir"):
+                    manager_fs_sensitive_read.add(norm_t)
             if op in ("read", "readdir"):
                 if normalize and norm_t in _BENIGN_SYS_READ_EXACT:
                     continue
                 fs_read.add(norm_t)
             else:
                 fs_write.add(norm_t)
+                if phase == "lifecycle":
+                    lifecycle_fs_write.add(norm_t)
         elif etype == "exec":
             norm_t = target
             if normalize:
@@ -428,12 +479,16 @@ def build_manifest(
                 norm_t, _ = _replace_prefix(norm_t, rc.project_dir, "<PROJECT>")
                 norm_t, _ = _replace_prefix(norm_t, rc.home_dir, "<HOME>")
             fs_exec.add(norm_t)
+            if phase == "lifecycle":
+                lifecycle_exec.add(norm_t)
             argv = ev.get("argv") or []
             if argv and norm_t not in exec_argv_samples:
                 exec_argv_samples[norm_t] = [str(a)[:120] for a in argv[:6]]
         elif etype == "dns":
             if target:
                 dns_hosts.add(target.lower())
+                if phase == "lifecycle":
+                    lifecycle_dns.add(target.lower())
         elif etype == "net":
             if proto == "unix" or target.startswith("/") or target.startswith("@"):
                 u = target
@@ -453,6 +508,8 @@ def build_manifest(
                 else:
                     if port > 0:
                         net_connect_ports.add(port)
+                        if phase == "lifecycle":
+                            lifecycle_ports.add(port)
                     ip_cls = _classify_ip(target)
                     if ip_cls == "public":
                         net_public_ips.add(label)
@@ -460,6 +517,11 @@ def build_manifest(
         elif etype == "syscall":
             if target:
                 dangerous_syscalls.add(target)
+                if phase == "lifecycle":
+                    lifecycle_danger.add(target)
+
+    lc_sens_paths = {e.split(":", 1)[1] for e in lifecycle_fs_sensitive if ":" in e}
+    manager_only_sens_read = sorted(manager_fs_sensitive_read - lc_sens_paths)
 
     # Deduplicate fs_read items already covered by fs_write only? No, keep separate for accurate diff.
     manifest: dict[str, Any] = {
@@ -491,6 +553,15 @@ def build_manifest(
                 "public_endpoints": sorted(net_public_ips),
             },
             "dangerous_syscalls": sorted(dangerous_syscalls),
+            "lifecycle": {
+                "fs_write": sorted(lifecycle_fs_write),
+                "fs_sensitive": sorted(lifecycle_fs_sensitive),
+                "exec": sorted(lifecycle_exec),
+                "dns_hosts": sorted(lifecycle_dns),
+                "connect_ports": sorted(lifecycle_ports),
+                "dangerous_syscalls": sorted(lifecycle_danger),
+            },
+            "manager_only_sensitive_read": manager_only_sens_read,
         },
         "meta": {
             "raw_event_counts": raw_counts,
@@ -605,6 +676,18 @@ def export_policy_tsv(
     if rc.home_dir:
         for rel in SENSITIVE_HOME_REL:
             emit("DENY_SENSITIVE", f"{rc.home_dir}/{rel}")
+    if rc.project_dir:
+        emit("DENY_SENSITIVE", f"{rc.project_dir}/.github/workflows")
+        emit("DENY_SENSITIVE", f"{rc.project_dir}/.git/hooks")
+
+    # Allow manager-only sensitive reads (e.g. npm reading ~/.npmrc) while keeping
+    # tainted lifecycle scripts (preinstall/postinstall/setup.py) hard-denied!
+    for entry in caps.get("manager_only_sensitive_read", []):
+        for concrete in _expand_token_for_policy(entry, rc):
+            if concrete.endswith(("/.npmrc", "/.config/pip/pip.conf", "/.pypirc", "/.cargo/config.toml")):
+                emit("MANAGER_ALLOW_SENS", concrete)
+                if os.path.exists(concrete):
+                    emit("LL_RO", concrete)
 
     # Baseline benign runtime reads
     for exact in _BENIGN_SYS_READ_EXACT:
@@ -745,7 +828,76 @@ def detect_preset(cmd: list[str]) -> str:
         return "npm"
     if any(x in joined for x in ("pip ", "pip3 ", "-m pip", "uv pip")):
         return "pip"
+    if "cargo" in joined:
+        return "cargo"
+    if joined.startswith("go ") or "/go " in joined:
+        return "go"
     return "generic"
+
+
+_SECRET_ENV_PATTERNS = re.compile(
+    r"(?:^(?:AWS|GCP|GOOGLE_APPLICATION_CREDENTIALS|AZURE|OPENAI|ANTHROPIC|GEMINI|"
+    r"GH|GITHUB|GITLAB|NPM_TOKEN|NODE_AUTH_TOKEN|PYPI|TWINE|CARGO_REGISTRY_TOKEN|"
+    r"DOCKER_PASSWORD|ACTIONS_ID_TOKEN|ACTIONS_RUNTIME_TOKEN|CI_JOB_TOKEN|VERCEL|"
+    r"NETLIFY|STRIPE|SLACK|HF_TOKEN|HUGGING_FACE)(?:_|$)|"
+    r"(?:_TOKEN|_SECRET|_SECRET_KEY|_API_KEY|_ACCESS_KEY|_PRIVATE_KEY|_PASSWORD|_PASSWD|_AUTH)$)",
+    re.IGNORECASE,
+)
+
+
+def scrub_env(env: dict[str, str], keep: list[str] | tuple[str, ...] = ()) -> tuple[dict[str, str], list[str]]:
+    """Strip credential-like environment variables unless explicitly listed in keep."""
+    keep_set = set(keep)
+    clean: dict[str, str] = {}
+    stripped: list[str] = []
+    for k, v in env.items():
+        if k in keep_set:
+            clean[k] = v
+        elif _SECRET_ENV_PATTERNS.search(k):
+            stripped.append(k)
+        else:
+            clean[k] = v
+    return clean, sorted(stripped)
+
+
+def export_landrun_cmd(manifest: dict[str, Any], ctx: RunContext) -> str:
+    """Export a .capseal.json manifest to an equivalent rootless `landrun` CLI command."""
+    import shlex
+
+    rc = ctx.normalized()
+    caps = manifest.get("capabilities", {})
+    fs_caps = caps.get("fs", {})
+    net_caps = caps.get("net", {})
+    ro: set[str] = {"/usr/lib", "/usr/lib64", "/lib", "/lib64", "/etc/ssl", "/etc/ca-certificates", "/proc"}
+    rox: set[str] = set()
+    rw: set[str] = set()
+
+    for entry in fs_caps.get("read", []):
+        for p in _expand_token_for_policy(entry, rc):
+            if not is_sensitive_path(p, rc.home_dir):
+                ro.add(p)
+    for entry in fs_caps.get("write", []):
+        for p in _expand_token_for_policy(entry, rc):
+            if not is_sensitive_path(p, rc.home_dir):
+                rw.add(p)
+    for entry in caps.get("exec", []):
+        for p in _expand_token_for_policy(entry, rc):
+            rox.add(p)
+
+    args = ["landrun"]
+    for p in sorted(ro - rw - rox):
+        args += ["--ro", p]
+    for p in sorted(rox - rw):
+        args += ["--rox", p]
+    for p in sorted(rw):
+        args += ["--rw", p]
+    for port in sorted(set(int(x) for x in net_caps.get("connect_ports", []))):
+        args += ["--connect-tcp", str(port)]
+    for port in sorted(set(int(x) for x in net_caps.get("bind_ports", []))):
+        args += ["--bind-tcp", str(port)]
+    cmd = manifest.get("context", {}).get("command") or ["<cmd>"]
+    args += ["--", *cmd]
+    return " ".join(shlex.quote(a) for a in args)
 
 
 def build_default_context(
@@ -767,6 +919,15 @@ def build_default_context(
                     caches.append(cand)
         elif eff_preset == "pip":
             for cand in (os.environ.get("PIP_CACHE_DIR"), os.environ.get("XDG_CACHE_HOME", f"{home}/.cache") + "/pip"):
+                if cand and cand not in caches:
+                    caches.append(cand)
+        elif eff_preset == "cargo":
+            ch = os.environ.get("CARGO_HOME", f"{home}/.cargo")
+            for cand in (f"{ch}/registry", f"{ch}/git"):
+                if cand not in caches:
+                    caches.append(cand)
+        elif eff_preset == "go":
+            for cand in (os.environ.get("GOMODCACHE", f"{home}/go/pkg/mod"), os.environ.get("GOCACHE", f"{home}/.cache/go-build")):
                 if cand and cand not in caches:
                     caches.append(cand)
     venv = venv_dir or os.environ.get("VIRTUAL_ENV", "")

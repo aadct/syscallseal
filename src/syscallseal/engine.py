@@ -20,6 +20,7 @@ from .manifest import (
     load_events_jsonl,
     normalize_fs_path,
     save_manifest,
+    scrub_env,
 )
 
 def find_rt_binary() -> str:
@@ -56,10 +57,16 @@ def record_command(
     normalize: bool = True,
     cwd: str | None = None,
     allow_io_uring: bool = False,
+    do_scrub_env: bool = False,
+    keep_env: list[str] | None = None,
     verbose: bool = False,
     env: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any], list[dict[str, Any]]]:
     rt = find_rt_binary()
+    eff_env = dict(os.environ if env is None else env)
+    stripped_env: list[str] = []
+    if do_scrub_env:
+        eff_env, stripped_env = scrub_env(eff_env, keep=keep_env or ())
     cleanup_raw = False
     if raw_events_path:
         raw_path = Path(raw_events_path)
@@ -80,13 +87,15 @@ def record_command(
     rt_cmd += ["--", *cmd]
 
     try:
-        proc = subprocess.run(rt_cmd, env=env, check=False)
+        proc = subprocess.run(rt_cmd, env=eff_env, check=False)
         events = load_events_jsonl(raw_path)
     finally:
         if cleanup_raw and raw_path.exists():
             raw_path.unlink(missing_ok=True)
 
     manifest = build_manifest(events, ctx, normalize=normalize, keep_raw=True)
+    if stripped_env:
+        manifest.setdefault("meta", {})["scrubbed_env_keys"] = stripped_env
     if output_manifest:
         save_manifest(manifest, output_manifest)
     return proc.returncode, manifest, events
@@ -103,13 +112,15 @@ def _default_tty_prompt(prompt: dict[str, Any], landlock_mode: str) -> dict[str,
     argv = prompt.get("argv") or []
 
     disp_target = f"{target}:{port}" if port else target
+    phase = prompt.get("phase", "manager")
     badge = "\033[1;31mSENSITIVE\033[0m " if sens else ""
+    ph_badge = "\033[1;35m[LIFECYCLE]\033[0m " if phase == "lifecycle" else ""
     extra = f" argv={argv}" if argv else ""
     proto_s = f" [{proto}]" if proto else ""
 
     sys.stderr.write(
         f"\n\033[1;33m[SyscallSeal PAUSED pid={prompt.get('pid')}]\033[0m "
-        f"{badge}{event}.{op}{proto_s} -> {disp_target}{extra}\n"
+        f"{ph_badge}{badge}{event}.{op}{proto_s} -> {disp_target}{extra}\n"
     )
     if can_addfd and landlock_mode == "strict":
         sys.stderr.write("  [a] Allow once (ADDFD)  [s] Allow & save  [d] Deny (EACCES)  [k] Kill tree > ")
@@ -199,6 +210,8 @@ def enforce_command(
     manifest_path: str | Path | None = None,
     save_updates: bool = False,
     allow_io_uring: bool = False,
+    do_scrub_env: bool = False,
+    keep_env: list[str] | None = None,
     verbose: bool = False,
     cwd: str | None = None,
     env: dict[str, str] | None = None,
@@ -206,6 +219,10 @@ def enforce_command(
 ) -> tuple[int, dict[str, Any]]:
     """Run cmd under Landlock + seccomp-unotify enforcing manifest capabilities."""
     rt = find_rt_binary()
+    eff_env = dict(os.environ if env is None else env)
+    stripped_env: list[str] = []
+    if do_scrub_env:
+        eff_env, stripped_env = scrub_env(eff_env, keep=keep_env or ())
     allow_addfd = (mode == "interactive")
     policy_text = export_policy_tsv(
         manifest,
@@ -299,7 +316,7 @@ def enforce_command(
         proc = subprocess.Popen(
             rt_cmd,
             pass_fds=(child_sock.fileno(),),
-            env=env,
+            env=eff_env,
             close_fds=True,
         )
         child_sock.close()
@@ -326,5 +343,6 @@ def enforce_command(
         "violations": violations,
         "stats": stats,
         "manifest_updated": updated_manifest,
+        "scrubbed_env_keys": stripped_env,
     }
     return rc, report

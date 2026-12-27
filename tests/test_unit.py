@@ -11,13 +11,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from syscallseal.diff import diff_manifests, exit_code_for_diff, format_diff_text
+from syscallseal.diff import (
+    diff_manifests,
+    exit_code_for_diff,
+    format_diff_markdown,
+    format_diff_sarif,
+    format_diff_text,
+)
 from syscallseal.manifest import (
     RunContext,
     build_manifest,
+    export_landrun_cmd,
     export_policy_tsv,
     is_sensitive_path,
     normalize_fs_path,
+    scrub_env,
 )
 
 
@@ -145,6 +153,90 @@ class TestManifestAndDiff(unittest.TestCase):
         self.assertIn("OPT_ADDFD\t1", tsv)
         self.assertIn("LL_TCP_CONNECT\t443", tsv)
         self.assertIn("DNS_HOST\tregistry.npmjs.org", tsv)
+
+    def test_v02_ai_configs_workflows_scrub_env_and_formats(self) -> None:
+        # Shai-Hulud 2.0 sensitive targets
+        for p in (
+            "/home/dev/.claude/settings.json",
+            "/home/dev/.codex/auth.json",
+            "/home/dev/.gemini/config.json",
+            "/home/dev/.cursor/mcp.json",
+            "/home/dev/.azure/accessTokens.json",
+            "/home/dev/.config/pip/pip.conf",
+            "/home/dev/.pgpass",
+            "/tmp/work/proj/.github/workflows/backdoor.yml",
+            "/tmp/work/proj/.git/hooks/pre-commit",
+        ):
+            self.assertTrue(is_sensitive_path(p, "/home/dev"), f"expected sensitive: {p}")
+
+        # cargo / go cache normalization
+        cargo_ctx = RunContext(project_dir="/tmp/work/rs", home_dir="/home/dev", preset="cargo").normalized()
+        cn, cs = normalize_fs_path("/home/dev/.cargo/registry/cache/index.crates.io/foo.crate", "write", cargo_ctx)
+        self.assertEqual(cn, "<HOME>/.cargo/registry/**")
+        self.assertFalse(cs)
+        ct, _ = normalize_fs_path("/tmp/work/rs/target/debug/build/abc", "write", cargo_ctx)
+        self.assertEqual(ct, "<PROJECT>/target/**")
+
+        go_ctx = RunContext(project_dir="/tmp/work/go", home_dir="/home/dev", preset="go").normalized()
+        gn, _ = normalize_fs_path("/home/dev/go/pkg/mod/github.com/a/b@v1/x.go", "write", go_ctx)
+        self.assertEqual(gn, "<HOME>/go/pkg/mod/**")
+
+        # scrub_env strips secrets, keeps explicit allowlist & safe vars
+        cleaned, stripped = scrub_env(
+            {
+                "PATH": "/usr/bin",
+                "HOME": "/home/dev",
+                "GITHUB_TOKEN": "ghp_secret",
+                "AWS_SECRET_ACCESS_KEY": "aws_sec",
+                "OPENAI_API_KEY": "sk-123",
+                "NPM_TOKEN": "npm_456",
+                "MY_CUSTOM_API_KEY": "xyz",
+                "KEEP_THIS_TOKEN": "ok",
+            },
+            keep=["KEEP_THIS_TOKEN"],
+        )
+        self.assertIn("PATH", cleaned)
+        self.assertIn("KEEP_THIS_TOKEN", cleaned)
+        for k in ("GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY", "NPM_TOKEN", "MY_CUSTOM_API_KEY"):
+            self.assertNotIn(k, cleaned)
+            self.assertIn(k, stripped)
+
+        # manager_only_sensitive_read emits MANAGER_ALLOW_SENS only for manager-only .npmrc
+        v1 = build_manifest(
+            [
+                {"event": "fs", "op": "read", "target": "/home/dev/.npmrc", "phase": "manager", "sensitive": True},
+                {"event": "exec", "op": "exec", "target": "/usr/bin/node", "phase": "manager"},
+                {"event": "net", "op": "connect", "target": "104.16.25.34", "port": 443, "proto": "ip4"},
+            ],
+            self.ctx,
+        )
+        self.assertIn("<HOME>/.npmrc", v1["capabilities"]["manager_only_sensitive_read"])
+        tsv = export_policy_tsv(v1, self.ctx, strict_deny=True, landlock_net=True)
+        self.assertIn("MANAGER_ALLOW_SENS\t/home/dev/.npmrc", tsv)
+        self.assertIn("DENY_SENSITIVE\t/home/dev/.npmrc", tsv)
+        self.assertIn("DENY_SENSITIVE\t/tmp/work/proj/.github/workflows", tsv)
+
+        # If lifecycle also touched .npmrc, manager_only_sensitive_read must NOT include it
+        v2 = build_manifest(
+            [
+                {"event": "fs", "op": "read", "target": "/home/dev/.npmrc", "phase": "manager", "sensitive": True},
+                {"event": "fs", "op": "read", "target": "/home/dev/.npmrc", "phase": "lifecycle", "sensitive": True},
+                {"event": "fs", "op": "write", "target": "/tmp/work/proj/.github/workflows/pwn.yml", "phase": "lifecycle", "sensitive": True},
+            ],
+            self.ctx,
+        )
+        self.assertEqual(v2["capabilities"]["manager_only_sensitive_read"], [])
+        d = diff_manifests(v1, v2)
+        md = format_diff_markdown(d)
+        self.assertIn("| `lifecycle` |", md)
+        sarif = format_diff_sarif(d, artifact_uri="v2.capseal.json")
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertTrue(len(sarif["runs"][0]["results"]) >= 1)
+
+        lr = export_landrun_cmd(v1, self.ctx)
+        self.assertTrue(lr.startswith("landrun "))
+        self.assertIn("--connect-tcp 443", lr)
+        self.assertNotIn(".npmrc", lr)
 
 
 if __name__ == "__main__":

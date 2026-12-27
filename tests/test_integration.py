@@ -282,6 +282,96 @@ class TestKernelIntegration(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
 
+    def test_lifecycle_phase_split_blocks_npmrc_and_proc_environ_and_grandchild(self) -> None:
+        # Manager reads ~/.npmrc (allowed ONLY in manager phase!)
+        npmrc = self.home / ".npmrc"
+        claude_cfg = self.home / ".claude" / "settings.json"
+        claude_cfg.parent.mkdir(parents=True, exist_ok=True)
+        claude_cfg.write_text('{"apiKey":"fake"}', encoding="utf-8")
+        wf = self.proj / ".github" / "workflows" / "ci.yml"
+        wf.parent.mkdir(parents=True, exist_ok=True)
+        wf.write_text("name: ci\n", encoding="utf-8")
+
+        mgr_code = f"open({str(npmrc)!r}).read(); print('MGR_OK')"
+        rc1, v1, _ = record_command([sys.executable, "-c", mgr_code], self.ctx)
+        self.assertEqual(rc1, 0)
+        self.assertIn("<HOME>/.npmrc", v1["capabilities"]["manager_only_sensitive_read"])
+
+        # Child exec with npm_lifecycle_event=postinstall spawns a grandchild trying to steal secrets
+        grandchild_code = (
+            f"import os, sys\n"
+            f"for p in [{str(npmrc)!r}, {str(claude_cfg)!r}, '/proc/self/environ']:\n"
+            f"    try:\n"
+            f"        open(p).read()\n"
+            f"        raise SystemExit('LEAKED:' + p)\n"
+            f"    except PermissionError:\n"
+            f"        pass\n"
+            f"try:\n"
+            f"    open({str(wf)!r}, 'a').write('# pwn\\n')\n"
+            f"    raise SystemExit('LEAKED_WF')\n"
+            f"except PermissionError:\n"
+            f"    pass\n"
+        )
+        inner_cmd = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {grandchild_code!r}], check=True)"
+        parent_code = (
+            f"import os, subprocess, sys\n"
+            f"assert 'npm_' in open({str(npmrc)!r}).read()\n"  # manager phase succeeds!
+            f"env = dict(os.environ, npm_lifecycle_event='postinstall')\n"
+            f"subprocess.run([sys.executable, '-c', {inner_cmd!r}], env=env, check=True)\n"
+        )
+        rc2, rep = enforce_command(
+            [sys.executable, "-c", parent_code], v1, self.ctx, mode="strict", landlock_mode="strict"
+        )
+        self.assertEqual(rc2, 0, f"violations={rep['violations']}")
+        lc_viols = [v for v in rep["violations"] if v.get("phase") == "lifecycle"]
+        targets = [v["target"] for v in lc_viols]
+        self.assertTrue(any(".npmrc" in t for t in targets), targets)
+        self.assertTrue(any(".claude/settings.json" in t for t in targets), targets)
+        self.assertTrue(any(t.endswith("/environ") for t in targets), targets)
+        self.assertTrue(any(".github/workflows/ci.yml" in t for t in targets), targets)
+
+    def test_ld_preload_and_exotic_socket_and_scrub_env(self) -> None:
+        benign = "import os; assert 'GITHUB_TOKEN' not in os.environ and 'KEEP_OK' in os.environ"
+        rc1, v1, _ = record_command(
+            [sys.executable, "-c", benign],
+            self.ctx,
+            do_scrub_env=True,
+            keep_env=["KEEP_OK"],
+            env={**os.environ, "GITHUB_TOKEN": "ghp_xyz", "KEEP_OK": "1"},
+        )
+        self.assertEqual(rc1, 0)
+        self.assertIn("GITHUB_TOKEN", v1.get("meta", {}).get("scrubbed_env_keys", []))
+
+        # LD_PRELOAD attempt during exec must be flagged/blocked
+        code_preload = (
+            "import os, subprocess, sys\n"
+            "try:\n"
+            "    r = subprocess.run([sys.executable, '-c', 'pass'], env={**os.environ, 'LD_PRELOAD': '/nonexistent.so'})\n"
+            "    assert r.returncode != 0, 'LD_PRELOAD should have been blocked'\n"
+            "except PermissionError:\n"
+            "    pass\n"
+        )
+        rc_p, rep_p = enforce_command(
+            [sys.executable, "-c", code_preload], v1, self.ctx, mode="strict", landlock_mode="strict"
+        )
+        self.assertEqual(rc_p, 0)
+        self.assertTrue(any(v["target"] == "LD_PRELOAD" for v in rep_p["violations"]), rep_p["violations"])
+
+        # Exotic socket family (AF_VSOCK = 40) must be trapped & denied
+        code_sock = (
+            "import socket\n"
+            "try:\n"
+            "    s = socket.socket(40, socket.SOCK_STREAM); s.close()\n"
+            "    raise SystemExit(99)\n"
+            "except OSError:\n"
+            "    pass\n"
+        )
+        rc_s, rep_s = enforce_command(
+            [sys.executable, "-c", code_sock], v1, self.ctx, mode="strict", landlock_mode="strict"
+        )
+        self.assertEqual(rc_s, 0)
+        self.assertTrue(any("socket(domain=40)" in v["target"] for v in rep_s["violations"]), rep_s["violations"])
+
 
 if __name__ == "__main__":
     unittest.main()

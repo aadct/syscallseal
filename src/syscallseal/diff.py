@@ -39,6 +39,7 @@ class DiffItem:
     value: str
     severity: str  # "info" | "low" | "medium" | "high" | "critical"
     reason: str
+    phase: str = ""  # "lifecycle" when introduced in an install/build script
 
 
 def _is_public_endpoint(ep: str) -> bool:
@@ -132,10 +133,19 @@ def diff_manifests(old_m: dict[str, Any], new_m: dict[str, Any]) -> dict[str, An
     items: list[DiffItem] = []
 
     # 1. Sensitive accesses
+    new_lc = new_c.get("lifecycle", {})
+    lc_sens = set(new_lc.get("fs_sensitive", []))
+    lc_danger = set(new_lc.get("dangerous_syscalls", []))
+    lc_write = set(new_lc.get("fs_write", []))
+    lc_exec = set(new_lc.get("exec", []))
+    lc_dns = set(new_lc.get("dns_hosts", []))
+    lc_ports = set(int(p) for p in new_lc.get("connect_ports", []))
+
     old_sens = set(old_c.get("fs", {}).get("sensitive", []))
     new_sens = set(new_c.get("fs", {}).get("sensitive", []))
     for v in sorted(new_sens - old_sens):
-        items.append(DiffItem("fs_sensitive", "added", v, "critical", "new sensitive path access"))
+        ph = "lifecycle" if v in lc_sens else ""
+        items.append(DiffItem("fs_sensitive", "added", v, "critical", "new sensitive path access", ph))
     for v in sorted(old_sens - new_sens):
         items.append(DiffItem("fs_sensitive", "removed", v, "info", "removed sensitive path access"))
 
@@ -143,7 +153,8 @@ def diff_manifests(old_m: dict[str, Any], new_m: dict[str, Any]) -> dict[str, An
     old_dg = set(old_c.get("dangerous_syscalls", []))
     new_dg = set(new_c.get("dangerous_syscalls", []))
     for v in sorted(new_dg - old_dg):
-        items.append(DiffItem("syscall_danger", "added", v, "critical", "new dangerous syscall (escape/injection)"))
+        ph = "lifecycle" if v in lc_danger else ""
+        items.append(DiffItem("syscall_danger", "added", v, "critical", "new dangerous syscall (escape/injection)", ph))
     for v in sorted(old_dg - new_dg):
         items.append(DiffItem("syscall_danger", "removed", v, "info", "removed dangerous syscall"))
 
@@ -152,7 +163,8 @@ def diff_manifests(old_m: dict[str, Any], new_m: dict[str, Any]) -> dict[str, An
     new_r = set(new_c.get("fs", {}).get("read", []))
     for v in sorted(new_r - old_r):
         sev, rsn = _score_added_fs_read(v)
-        items.append(DiffItem("fs_read", "added", v, sev, rsn))
+        ph = "lifecycle" if f"read:{v}" in lc_sens else ""
+        items.append(DiffItem("fs_read", "added", v, sev, rsn, ph))
     for v in sorted(old_r - new_r):
         items.append(DiffItem("fs_read", "removed", v, "info", "no longer read"))
 
@@ -160,7 +172,8 @@ def diff_manifests(old_m: dict[str, Any], new_m: dict[str, Any]) -> dict[str, An
     new_w = set(new_c.get("fs", {}).get("write", []))
     for v in sorted(new_w - old_w):
         sev, rsn = _score_added_fs_write(v)
-        items.append(DiffItem("fs_write", "added", v, sev, rsn))
+        ph = "lifecycle" if v in lc_write else ""
+        items.append(DiffItem("fs_write", "added", v, sev, rsn, ph))
     for v in sorted(old_w - new_w):
         items.append(DiffItem("fs_write", "removed", v, "info", "no longer written"))
 
@@ -169,7 +182,8 @@ def diff_manifests(old_m: dict[str, Any], new_m: dict[str, Any]) -> dict[str, An
     new_x = set(new_c.get("exec", []))
     for v in sorted(new_x - old_x):
         sev, rsn = _score_added_exec(v)
-        items.append(DiffItem("exec", "added", v, sev, rsn))
+        ph = "lifecycle" if v in lc_exec else ""
+        items.append(DiffItem("exec", "added", v, sev, rsn, ph))
     for v in sorted(old_x - new_x):
         items.append(DiffItem("exec", "removed", v, "info", "no longer executed"))
 
@@ -183,7 +197,8 @@ def diff_manifests(old_m: dict[str, Any], new_m: dict[str, Any]) -> dict[str, An
 
     for v in sorted(new_dns - old_dns):
         sev, rsn = _score_added_dns(v)
-        items.append(DiffItem("dns_host", "added", v, sev, rsn))
+        ph = "lifecycle" if v in lc_dns else ""
+        items.append(DiffItem("dns_host", "added", v, sev, rsn, ph))
     for v in sorted(old_dns - new_dns):
         items.append(DiffItem("dns_host", "removed", v, "info", "no longer queried"))
 
@@ -191,7 +206,8 @@ def diff_manifests(old_m: dict[str, Any], new_m: dict[str, Any]) -> dict[str, An
     new_conn = set(new_net.get("connect", []))
     for v in sorted(new_conn - old_conn):
         sev, rsn = _score_added_net_connect(v, old_ports, old_dns, new_dns)
-        items.append(DiffItem("net_connect", "added", v, sev, rsn))
+        ph = "lifecycle" if _endpoint_port(v) in lc_ports else ""
+        items.append(DiffItem("net_connect", "added", v, sev, rsn, ph))
     for v in sorted(old_conn - new_conn):
         items.append(DiffItem("net_connect", "removed", v, "info", "no longer contacted"))
 
@@ -281,7 +297,95 @@ def format_diff_text(diff: dict[str, Any], color: bool = False) -> str:
             sym = "+" if it["change"] == "added" else "-"
             sev = it["severity"].upper()
             tag = c(sev_color.get(it["severity"], "0"), f"[{sev:8s}]")
-            lines.append(f"  {sym} {tag} {it['category']:14s} {it['value']}  ({it['reason']})")
+            ph = " [LIFECYCLE]" if it.get("phase") == "lifecycle" else ""
+            lines.append(f"  {sym} {tag} {it['category']:14s} {it['value']}{ph}  ({it['reason']})")
     else:
         lines.append("  (no capability changes)")
     return "\n".join(lines)
+
+
+def format_diff_markdown(diff: dict[str, Any]) -> str:
+    old_p = diff.get("old_package") or "baseline"
+    new_p = diff.get("new_package") or "candidate"
+    max_sev = diff.get("max_severity", "none").upper()
+    lines = [
+        f"### SyscallSeal Diff: `{old_p}` → `{new_p}`",
+        "",
+        f"- **Max severity:** `{max_sev}`",
+        f"- **Added:** `{diff['added_total']}` (actionable: `{diff['added_actionable']}`, info: `{diff['added_info']}`) · **Removed:** `{diff['removed_total']}`",
+        "",
+    ]
+    if not diff["items"]:
+        lines.append("_No capability changes detected._")
+        return "\n".join(lines)
+    lines.append("| Change | Severity | Phase | Category | Capability | Reason |")
+    lines.append("| --- | --- | --- | --- | --- | --- |")
+    sorted_items = sorted(
+        diff["items"],
+        key=lambda x: (0 if x["change"] == "added" else 1, -SEVERITY_ORDER.get(x["severity"], 0), x["category"], x["value"]),
+    )
+    for it in sorted_items:
+        sym = "+" if it["change"] == "added" else "-"
+        val = str(it["value"]).replace("|", "\\|")
+        ph = it.get("phase") or "manager"
+        lines.append(f"| `{sym}` | `{it['severity'].upper()}` | `{ph}` | `{it['category']}` | `{val}` | {it['reason']} |")
+    return "\n".join(lines)
+
+
+def format_diff_sarif(diff: dict[str, Any], artifact_uri: str = ".capseal.json") -> dict[str, Any]:
+    """Emit SARIF 2.1.0 for GitHub Code Scanning / Security tab."""
+    sev_to_level = {
+        "critical": "error",
+        "high": "error",
+        "medium": "warning",
+        "low": "note",
+        "info": "note",
+    }
+    rules: dict[str, dict[str, Any]] = {}
+    results: list[dict[str, Any]] = []
+    for it in diff["items"]:
+        if it["change"] != "added":
+            continue
+        rule_id = f"syscallseal/{it['category']}/{it['severity']}"
+        if rule_id not in rules:
+            rules[rule_id] = {
+                "id": rule_id,
+                "name": f"CapabilityEscalation_{it['category']}_{it['severity']}",
+                "shortDescription": {"text": f"Added {it['severity']} {it['category']} capability"},
+                "defaultConfiguration": {"level": sev_to_level.get(it["severity"], "warning")},
+                "properties": {"security-severity": str({"critical": 9.5, "high": 8.0, "medium": 5.5, "low": 2.5, "info": 1.0}.get(it["severity"], 5.0))},
+            }
+        ph = f" [phase={it['phase']}]" if it.get("phase") else ""
+        results.append(
+            {
+                "ruleId": rule_id,
+                "level": sev_to_level.get(it["severity"], "warning"),
+                "message": {
+                    "text": f"Added {it['category']} capability `{it['value']}`{ph}: {it['reason']}"
+                },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": artifact_uri},
+                            "region": {"startLine": 1},
+                        }
+                    }
+                ],
+            }
+        )
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "SyscallSeal",
+                        "informationUri": "https://github.com/aadct/syscallseal",
+                        "rules": [rules[k] for k in sorted(rules)],
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }

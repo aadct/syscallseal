@@ -8,11 +8,18 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .diff import diff_manifests, exit_code_for_diff, format_diff_text
+from .diff import (
+    diff_manifests,
+    exit_code_for_diff,
+    format_diff_markdown,
+    format_diff_sarif,
+    format_diff_text,
+)
 from .engine import enforce_command, probe_capabilities, record_command
 from .manifest import (
     build_default_context,
     build_manifest,
+    export_landrun_cmd,
     load_events_jsonl,
     load_manifest,
     save_manifest,
@@ -60,6 +67,8 @@ def _cmd_record(args: argparse.Namespace, cmd: list[str]) -> int:
         normalize=not args.no_normalize,
         cwd=args.cwd,
         allow_io_uring=args.allow_io_uring,
+        do_scrub_env=args.scrub_env,
+        keep_env=args.keep_env,
         verbose=args.verbose,
     )
     caps = manifest["capabilities"]
@@ -93,11 +102,36 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     old_m = load_manifest(args.old_manifest)
     new_m = load_manifest(args.new_manifest)
     d = diff_manifests(old_m, new_m)
-    if args.json:
-        print(json.dumps(d, indent=2))
+    fmt = "json" if args.json else args.format
+    if fmt == "json":
+        rendered = json.dumps(d, indent=2)
+    elif fmt == "md":
+        rendered = format_diff_markdown(d)
+    elif fmt == "sarif":
+        rendered = json.dumps(format_diff_sarif(d, artifact_uri=args.new_manifest), indent=2)
     else:
-        print(format_diff_text(d, color=(sys.stdout.isatty() and not args.no_color)))
+        rendered = format_diff_text(d, color=(sys.stdout.isatty() and not args.no_color and not args.out))
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(rendered + "\n", encoding="utf-8")
+    else:
+        print(rendered)
     return exit_code_for_diff(d, fail_on=args.fail_on)
+
+
+def _cmd_export_landrun(args: argparse.Namespace) -> int:
+    manifest = load_manifest(args.manifest)
+    ctx = build_default_context(
+        manifest.get("context", {}).get("command") or [],
+        project_dir=args.project_dir,
+        package=manifest.get("package") or "",
+        preset=args.preset if args.preset != "auto" else manifest.get("preset", "auto"),
+        cache_dirs=args.cache_dir,
+        venv_dir=args.venv_dir,
+    )
+    print(export_landrun_cmd(manifest, ctx))
+    return 0
 
 
 def _cmd_enforce(args: argparse.Namespace, cmd: list[str]) -> int:
@@ -128,6 +162,8 @@ def _cmd_enforce(args: argparse.Namespace, cmd: list[str]) -> int:
         manifest_path=args.manifest,
         save_updates=args.update,
         allow_io_uring=args.allow_io_uring,
+        do_scrub_env=args.scrub_env,
+        keep_env=args.keep_env,
         verbose=args.verbose,
         cwd=args.cwd,
     )
@@ -142,8 +178,9 @@ def _cmd_enforce(args: argparse.Namespace, cmd: list[str]) -> int:
         for v in report["violations"][:20]:
             ep = f":{v['port']}" if v.get("port") else ""
             badge = " SENSITIVE" if v.get("sensitive") else ""
+            ph = " LIFECYCLE" if v.get("phase") == "lifecycle" else ""
             print(
-                f"  [{v['decision']}{badge}] {v['event']}.{v['op']} -> {v['target']}{ep}",
+                f"  [{v['decision']}{ph}{badge}] {v['event']}.{v['op']} -> {v['target']}{ep}",
                 file=sys.stderr,
             )
     return rc
@@ -187,20 +224,22 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("-o", "--output", default=".capseal.json")
     pr.add_argument("--raw-events", default=None, help="Also save deduplicated raw JSONL events")
     pr.add_argument("--package", default=None, help="Package label (e.g. chalk@5.3.0)")
-    pr.add_argument("--preset", choices=["auto", "npm", "pip", "generic"], default="auto")
+    pr.add_argument("--preset", choices=["auto", "npm", "pip", "cargo", "go", "generic"], default="auto")
     pr.add_argument("--project-dir", default=None)
     pr.add_argument("--venv-dir", default=None)
     pr.add_argument("--cache-dir", action="append", default=[])
     pr.add_argument("--cwd", default=None)
     pr.add_argument("--no-normalize", action="store_true")
     pr.add_argument("--allow-io-uring", action="store_true")
+    pr.add_argument("--scrub-env", action="store_true", help="Strip secret-like env vars before exec")
+    pr.add_argument("--keep-env", action="append", default=[], help="Keep specific env var when --scrub-env is set")
     pr.add_argument("--verbose", action="store_true")
 
     pn = sub.add_parser("normalize", help="Rebuild a .capseal.json manifest from raw JSONL events")
     pn.add_argument("raw_jsonl")
     pn.add_argument("-o", "--output", default=".capseal.json")
     pn.add_argument("--package", default=None)
-    pn.add_argument("--preset", choices=["auto", "npm", "pip", "generic"], default="auto")
+    pn.add_argument("--preset", choices=["auto", "npm", "pip", "cargo", "go", "generic"], default="auto")
     pn.add_argument("--project-dir", default=None)
     pn.add_argument("--venv-dir", default=None)
     pn.add_argument("--cache-dir", action="append", default=[])
@@ -209,7 +248,9 @@ def build_parser() -> argparse.ArgumentParser:
     pd = sub.add_parser("diff", help="Compare two .capseal.json manifests (v1 -> v2)")
     pd.add_argument("old_manifest")
     pd.add_argument("new_manifest")
-    pd.add_argument("--json", action="store_true")
+    pd.add_argument("--format", choices=["text", "json", "md", "sarif"], default="text")
+    pd.add_argument("--json", action="store_true", help="Alias for --format json")
+    pd.add_argument("--out", default=None, help="Write formatted diff output to file")
     pd.add_argument("--no-color", action="store_true")
     pd.add_argument("--fail-on", choices=["info", "low", "medium", "high", "critical"], default="medium")
 
@@ -220,14 +261,23 @@ def build_parser() -> argparse.ArgumentParser:
     pe.add_argument("--no-landlock-net", action="store_true")
     pe.add_argument("--landlock-scope", action="store_true", help="Enable Landlock ABI 6+ signal/abstract-unix scope")
     pe.add_argument("--update", action="store_true", help="Save interactively approved capabilities to manifest")
-    pe.add_argument("--preset", choices=["auto", "npm", "pip", "generic"], default="auto")
+    pe.add_argument("--preset", choices=["auto", "npm", "pip", "cargo", "go", "generic"], default="auto")
     pe.add_argument("--project-dir", default=None)
     pe.add_argument("--venv-dir", default=None)
     pe.add_argument("--cache-dir", action="append", default=[])
     pe.add_argument("--cwd", default=None)
     pe.add_argument("--allow-io-uring", action="store_true")
+    pe.add_argument("--scrub-env", action="store_true", help="Strip secret-like env vars before exec")
+    pe.add_argument("--keep-env", action="append", default=[], help="Keep specific env var when --scrub-env is set")
     pe.add_argument("--json", action="store_true")
     pe.add_argument("--verbose", action="store_true")
+
+    pl = sub.add_parser("export-landrun", help="Export a .capseal.json manifest to equivalent landrun CLI flags")
+    pl.add_argument("manifest")
+    pl.add_argument("--preset", choices=["auto", "npm", "pip", "cargo", "go", "generic"], default="auto")
+    pl.add_argument("--project-dir", default=None)
+    pl.add_argument("--venv-dir", default=None)
+    pl.add_argument("--cache-dir", action="append", default=[])
 
     pi = sub.add_parser("inspect", help="Summarize a .capseal.json manifest")
     pi.add_argument("manifest")
@@ -250,6 +300,8 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(_cmd_diff(args))
     if args.subcmd == "enforce":
         raise SystemExit(_cmd_enforce(args, cmd_part))
+    if args.subcmd == "export-landrun":
+        raise SystemExit(_cmd_export_landrun(args))
     if args.subcmd == "inspect":
         raise SystemExit(_cmd_inspect(args))
     raise SystemExit(2)
